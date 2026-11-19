@@ -1,0 +1,5 @@
+Ligacoes,Requests/sec,Latencia Media,Latencia P99,Erros
+100,435578.11,224.88us,1.61ms,0
+500,266892.39,36.05ms,369.90ms,0
+1000,263740.68,62.51ms,692.44ms,0
+2000,267667.59,69.31ms,797.12ms,0
