@@ -1,74 +1,70 @@
-import subprocess
-import time
 import csv
 import re
+import subprocess
+import time
 
 def run_cmd(cmd):
     subprocess.run(cmd, shell=True, check=True)
 
 def parse_wrk_output(output):
-    """Extrai os Request/sec e Latency do output texto do wrk."""
-    rps = "0"
-    lat = "0"
-    
-    # Procurar Requests/sec
-    rps_match = re.search(r"Requests/sec:\s+([\d.]+)", output)
-    if rps_match:
-        rps = rps_match.group(1)
-        
-    # Procurar Latência Média (linha que começa com Latency)
-    lat_match = re.search(r"Latency\s+([\d.]+[mu]?s)", output)
-    if lat_match:
-        lat = lat_match.group(1)
-        
-    return rps, lat
+    rps = re.search(r"Requests/sec:\s+([\d.]+)", output)
+    lat_avg = re.search(r"Latency\s+([\d.]+[a-zA-Z]+)", output)
+    lat_p99 = re.search(r"99%\s+([\d.]+[a-zA-Z]+)", output)
+    errors = re.search(r"Non-2xx or 3xx responses:\s+(\d+)", output)
 
-# 1. Configurar Rede e Nginx
+    return (
+        rps.group(1) if rps else "0",
+        lat_avg.group(1) if lat_avg else "0",
+        lat_p99.group(1) if lat_p99 else "0",
+        errors.group(1) if errors else "0",
+    )
+
+def test_envoy(cores, conns):
+    print(f"\n--- Envoy | {cores} core(s) | {conns} ligações (10s) ---")
+    envoy_proc = subprocess.Popen(
+        ["sudo", "ip", "netns", "exec", "ns-lb", "./envoy", "-c", "envoy-demo.yaml", "--concurrency", str(cores)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    time.sleep(2)
+
+    try:
+        wrk_cmd = f"ulimit -n 65535 && wrk -t4 -c{conns} -d10s --latency http://10.0.1.2:8080/"
+        result = subprocess.run(
+            ["sudo", "ip", "netns", "exec", "ns-client", "bash", "-c", wrk_cmd],
+            capture_output=True,
+            text=True,
+        )
+        rps, lat_avg, lat_p99, errors = parse_wrk_output(result.stdout)
+        print(f"Resultado: {rps} RPS | Média: {lat_avg} | P99: {lat_p99} | Erros: {errors}")
+        return rps, lat_avg, lat_p99, errors
+    finally:
+        envoy_proc.terminate()
+        subprocess.run("sudo killall envoy 2>/dev/null", shell=True)
+        time.sleep(1)
+
 print("1. A configurar a topologia e Nginx...")
 run_cmd("./setup_net.sh")
 subprocess.run("sudo ip netns exec ns-backend nginx -s stop 2>/dev/null", shell=True)
 run_cmd("sudo ip netns exec ns-backend nginx -c $(pwd)/nginx-backend.conf")
 
-# 2. Preparar ficheiro CSV para resultados
-csv_filename = "resultados_envoy.csv"
-cores_to_test = [1, 2, 4, 6, 8]
+try:
+    # Experiência A: Escalabilidade por Cores (100 ligações fixas)
+    with open("resultados_envoy_cores.csv", mode="w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Cores", "Requests/sec", "Latencia Media", "Latencia P99", "Erros"])
+        for cores in [1, 2, 4, 6, 8]:
+            writer.writerow([cores, *test_envoy(cores, 100)])
 
-with open(csv_filename, mode='w', newline='') as file:
-    writer = csv.writer(file)
-    writer.writerow(["Cores", "Requests/sec", "Latencia Media"])
-    
-    # 3. Testar Envoy para cada configuração de Cores
-    for cores in cores_to_test:
-        print(f"\n--- A testar Envoy com {cores} core(s) ---")
-        
-        # Arrancar Envoy
-        envoy_proc = subprocess.Popen(
-            ["sudo", "ip", "netns", "exec", "ns-lb", "./envoy", "-c", "envoy-demo.yaml", "--concurrency", str(cores)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
-        )
-        time.sleep(2) # Dar tempo para iniciar
-        
-        try:
-            print("A bombardear com tráfego (10 segundos)...")
-            result = subprocess.run(
-                ["sudo", "ip", "netns", "exec", "ns-client", "wrk", "-t4", "-c100", "-d10s", "http://10.0.1.2:8080/"],
-                capture_output=True,
-                text=True
-            )
-            
-            rps, lat = parse_wrk_output(result.stdout)
-            print(f"Resultado: {rps} RPS | Latência: {lat}")
-            
-            # Guardar no Excel/CSV
-            writer.writerow([cores, rps, lat])
-            
-        finally:
-            print("A desligar Envoy...")
-            subprocess.run("sudo killall envoy 2>/dev/null", shell=True)
-            time.sleep(1) # Tempo para matar o processo antes do próximo loop
+    # Experiência B: Concorrência Envoy 8 cores (1-para-1 com XDP)
+    with open("resultados_envoy_conns.csv", mode="w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Ligacoes", "Requests/sec", "Latencia Media", "Latencia P99", "Erros"])
+        for conns in [100, 500, 1000, 2000]:
+            writer.writerow([conns, *test_envoy(8, conns)])
 
-# 4. Limpeza Final
-print("\nTestes concluídos! A limpar recursos finais...")
-subprocess.run("sudo ip netns exec ns-backend nginx -s stop 2>/dev/null", shell=True)
-print(f"Resultados guardados de forma limpa em {csv_filename}.")
+finally:
+    print("\nA limpar Nginx...")
+    subprocess.run("sudo ip netns exec ns-backend nginx -s stop 2>/dev/null", shell=True)
+
+print("Concluído: resultados_envoy_cores.csv e resultados_envoy_conns.csv gerados.")
