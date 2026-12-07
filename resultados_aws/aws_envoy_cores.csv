@@ -1,0 +1,5 @@
+Cores,Requests/sec,Latencia Media,Latencia P99,Erros
+1,14725.98,67.68ms,86.37ms,0
+2,30779.31,32.43ms,39.84ms,0
+4,57334.85,17.43ms,22.90ms,0
+8,70680.71,14.14ms,18.67ms,0
