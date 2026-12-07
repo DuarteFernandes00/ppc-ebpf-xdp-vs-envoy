@@ -59,7 +59,7 @@ envoy_8c_lb = load_lb_csv("aws_envoy_8c_lb.csv")
 xdp_lb = load_lb_csv("aws_xdp_lb.csv")
 
 # ---------------------------------------------------------
-# 1. Throughput (RPS) vs. Ligações
+# 1. Throughput (RPS) vs. connections
 # ---------------------------------------------------------
 fig, ax = plt.subplots(figsize=(8.2, 5.0))
 x = np.arange(len(envoy_conns))
@@ -73,7 +73,7 @@ b2 = ax.bar(x + w/2, xdp_conns["Requests/sec"] / 1000, width=w,
 ax.set_xticks(x)
 ax.set_xticklabels(envoy_conns["Ligacoes"].astype(str))
 ax.set_ylim(0, 435)
-ax.set_xlabel("Ligações Concorrentes (wrk)")
+ax.set_xlabel("Concurrent Connections (wrk)")
 ax.set_ylabel("Throughput (k RPS)")
 ax.set_title("Throughput: Envoy (8 cores) vs. eBPF/XDP", pad=28)
 ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.11), ncol=2, frameon=False)
@@ -90,20 +90,20 @@ fig.savefig(os.path.join(OUT_DIR, "4_throughput_envoy_vs_xdp.png"))
 plt.close(fig)
 
 # ---------------------------------------------------------
-# 2. Latência Média e P99 vs. Ligações (escala log)
+# 2. Average and P99 latency vs. connections (log scale)
 # ---------------------------------------------------------
 fig, ax = plt.subplots(figsize=(8.2, 4.8))
 conns = envoy_conns["Ligacoes"].astype(str)
 
-ax.plot(conns, envoy_conns["Latencia_Media_ms"], marker="o", linestyle="--", color="#3b82f6", label="Envoy — Média")
+ax.plot(conns, envoy_conns["Latencia_Media_ms"], marker="o", linestyle="--", color="#3b82f6", label="Envoy — Average")
 ax.plot(conns, envoy_conns["Latencia_P99_ms"],   marker="s", linestyle="-",  color="#1d4ed8", label="Envoy — P99")
-ax.plot(conns, xdp_conns["Latencia_Media_ms"],   marker="o", linestyle="--", color="#10b981", label="eBPF/XDP — Média")
+ax.plot(conns, xdp_conns["Latencia_Media_ms"],   marker="o", linestyle="--", color="#10b981", label="eBPF/XDP — Average")
 ax.plot(conns, xdp_conns["Latencia_P99_ms"],     marker="s", linestyle="-",  color="#047857", label="eBPF/XDP — P99")
 
 ax.set_yscale("log")
-ax.set_xlabel("Ligações Concorrentes (wrk)")
-ax.set_ylabel("Latência (ms) — escala logarítmica")
-ax.set_title("Latência Média e P99: Envoy vs. eBPF/XDP")
+ax.set_xlabel("Concurrent Connections (wrk)")
+ax.set_ylabel("Latency (ms) — logarithmic scale")
+ax.set_title("Average and P99 Latency: Envoy vs. eBPF/XDP")
 ax.legend(loc="upper left")
 
 fig.tight_layout()
@@ -111,20 +111,20 @@ fig.savefig(os.path.join(OUT_DIR, "5_latencia_envoy_vs_xdp.png"))
 plt.close(fig)
 
 # ---------------------------------------------------------
-# 3. Escalabilidade Multicore do Envoy (1, 2, 4, 8 cores)
+# 3. Envoy multicore scalability (1, 2, 4, 8 cores)
 # ---------------------------------------------------------
 fig, ax1 = plt.subplots(figsize=(8.2, 5.2))
 cores = envoy_cores["Cores"].values
 rps_k = envoy_cores["Requests/sec"].values / 1000.0
 ideal_k = rps_k[0] * (cores / cores[0])
 
-ax1.plot(cores, rps_k, marker="o", linewidth=2.2, color="#3b82f6", label="Envoy (medido)")
-ax1.plot(cores, ideal_k, linestyle="--", color="#94a3b8", label="Escalabilidade linear ideal")
+ax1.plot(cores, rps_k, marker="o", linewidth=2.2, color="#3b82f6", label="Envoy (measured)")
+ax1.plot(cores, ideal_k, linestyle="--", color="#94a3b8", label="Ideal linear scalability")
 ax1.set_xticks(cores)
 ax1.set_ylim(0, 130)
-ax1.set_xlabel("Número de Cores / Workers (Envoy)")
+ax1.set_xlabel("Number of CPU Cores / Workers (Envoy)")
 ax1.set_ylabel("Throughput (k RPS)", color="#1d4ed8")
-ax1.set_title("Escalabilidade Multicore do Envoy (@ 1000 ligações)", pad=30)
+ax1.set_title("Envoy Multicore Scalability (@ 1000 connections)", pad=30)
 
 for c, r in zip(cores, rps_k):
     speedup = r / rps_k[0]
@@ -139,9 +139,9 @@ for c, r in zip(cores, rps_k):
 
 ax2 = ax1.twinx()
 ax2.spines["top"].set_visible(False)
-ax2.plot(cores, envoy_cores["Latencia_P99_ms"], marker="^", linestyle=":", color="#ef4444", label="Latência P99 (ms)")
+ax2.plot(cores, envoy_cores["Latencia_P99_ms"], marker="^", linestyle=":", color="#ef4444", label="P99 Latency (ms)")
 ax2.set_ylim(0, 98)
-ax2.set_ylabel("Latência P99 (ms)", color="#ef4444")
+ax2.set_ylabel("P99 Latency (ms)", color="#ef4444")
 
 lines1, labels1 = ax1.get_legend_handles_labels()
 lines2, labels2 = ax2.get_legend_handles_labels()
@@ -153,7 +153,7 @@ fig.savefig(os.path.join(OUT_DIR, "6_escalabilidade_envoy_cores.png"))
 plt.close(fig)
 
 # ---------------------------------------------------------
-# 4. Utilização Média de CPU no LB sob carga
+# 4. Average CPU utilization on the LB under load
 # ---------------------------------------------------------
 envoy_active = envoy_8c_lb[envoy_8c_lb["idle"] < 95.0]
 xdp_active = xdp_lb[xdp_lb["idle"] < 99.5]
@@ -178,16 +178,16 @@ ax.bar(x_cpu, idle_vals, w_cpu, bottom=bottom_idle, label="Idle (%idle)", color=
 ax.set_xticks(x_cpu)
 ax.set_xticklabels(labels)
 ax.set_ylim(0, 110)
-ax.set_ylabel("Utilização de CPU no bench-lb (%)")
-ax.set_title("Distribuição Média de CPU no Load Balancer (sob carga)")
+ax.set_ylabel("CPU Utilization on bench-lb (%)")
+ax.set_title("Average CPU Distribution on the Load Balancer (under load)")
 ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=False)
 
 for i in range(len(labels)):
     busy = 100.0 - idle_vals[i]
-    ax.text(i, 102.5, f"Ativo: {busy:.1f}%", ha="center", fontweight="bold", fontsize=10)
+    ax.text(i, 102.5, f"Active: {busy:.1f}%", ha="center", fontweight="bold", fontsize=10)
 
 fig.tight_layout()
 fig.savefig(os.path.join(OUT_DIR, "7_cpu_lb_envoy_vs_xdp.png"))
 plt.close(fig)
 
-print("Gráficos atualizados em:", OUT_DIR)
+print("Charts updated in:", OUT_DIR)
