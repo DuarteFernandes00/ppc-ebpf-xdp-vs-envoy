@@ -66,7 +66,7 @@ x = np.arange(len(envoy_conns))
 w = 0.36
 
 b1 = ax.bar(x - w/2, envoy_conns["Requests/sec"] / 1000, width=w,
-            label="Envoy (8 cores, userspace)", color="#3b82f6")
+            label="Envoy (8 worker threads, userspace)", color="#3b82f6")
 b2 = ax.bar(x + w/2, xdp_conns["Requests/sec"] / 1000, width=w,
             label="eBPF/XDP (kernel-space)", color="#10b981")
 
@@ -75,7 +75,7 @@ ax.set_xticklabels(envoy_conns["Ligacoes"].astype(str))
 ax.set_ylim(0, 435)
 ax.set_xlabel("Concurrent Connections (wrk)")
 ax.set_ylabel("Throughput (k RPS)")
-ax.set_title("Throughput: Envoy (8 cores) vs. eBPF/XDP", pad=28)
+ax.set_title("Throughput (AWS EC2): Envoy (8 worker threads) vs. eBPF/XDP", pad=28)
 ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.11), ncol=2, frameon=False)
 
 for bars in (b1, b2):
@@ -103,7 +103,7 @@ ax.plot(conns, xdp_conns["Latencia_P99_ms"],     marker="s", linestyle="-",  col
 ax.set_yscale("log")
 ax.set_xlabel("Concurrent Connections (wrk)")
 ax.set_ylabel("Latency (ms) — logarithmic scale")
-ax.set_title("Average and P99 Latency: Envoy vs. eBPF/XDP")
+ax.set_title("Average and P99 Latency (AWS EC2): Envoy vs. eBPF/XDP")
 ax.legend(loc="upper left")
 
 fig.tight_layout()
@@ -111,22 +111,22 @@ fig.savefig(os.path.join(OUT_DIR, "5_latencia_envoy_vs_xdp.png"))
 plt.close(fig)
 
 # ---------------------------------------------------------
-# 3. Envoy multicore scalability (1, 2, 4, 8 cores)
+# 3. Envoy worker thread scalability (1, 2, 4, 8 workers)
 # ---------------------------------------------------------
 fig, ax1 = plt.subplots(figsize=(8.2, 5.2))
-cores = envoy_cores["Cores"].values
+workers = envoy_cores["Cores"].values
 rps_k = envoy_cores["Requests/sec"].values / 1000.0
-ideal_k = rps_k[0] * (cores / cores[0])
+ideal_k = rps_k[0] * (workers / workers[0])
 
-ax1.plot(cores, rps_k, marker="o", linewidth=2.2, color="#3b82f6", label="Envoy (measured)")
-ax1.plot(cores, ideal_k, linestyle="--", color="#94a3b8", label="Ideal linear scalability")
-ax1.set_xticks(cores)
+ax1.plot(workers, rps_k, marker="o", linewidth=2.2, color="#3b82f6", label="Envoy (measured)")
+ax1.plot(workers, ideal_k, linestyle="--", color="#94a3b8", label="Ideal linear scalability")
+ax1.set_xticks(workers)
 ax1.set_ylim(0, 130)
-ax1.set_xlabel("Number of CPU Cores / Workers (Envoy)")
+ax1.set_xlabel("Worker Threads (--concurrency)")
 ax1.set_ylabel("Throughput (k RPS)", color="#1d4ed8")
-ax1.set_title("Envoy Multicore Scalability (@ 1000 connections)", pad=30)
+ax1.set_title("Envoy Worker Thread Scalability (AWS EC2, @ 1000 connections)", pad=30)
 
-for c, r in zip(cores, rps_k):
+for c, r in zip(workers, rps_k):
     speedup = r / rps_k[0]
     if c == 4:
         ax1.annotate(f"{r:.1f}k\n({speedup:.2f}x)", (c, r),
@@ -139,9 +139,9 @@ for c, r in zip(cores, rps_k):
 
 ax2 = ax1.twinx()
 ax2.spines["top"].set_visible(False)
-ax2.plot(cores, envoy_cores["Latencia_P99_ms"], marker="^", linestyle=":", color="#ef4444", label="P99 Latency (ms)")
+ax2.plot(workers, envoy_cores["Latencia_P99_ms"], marker="^", linestyle=":", color="#ef4444", label="P99 Latency (ms)")
 ax2.set_ylim(0, 98)
-ax2.set_ylabel("P99 Latency (ms)", color="#ef4444")
+ax2.set_ylabel("P99 Latency (ms)", color="#ef4444", labelpad=12)
 
 lines1, labels1 = ax1.get_legend_handles_labels()
 lines2, labels2 = ax2.get_legend_handles_labels()
@@ -155,10 +155,10 @@ plt.close(fig)
 # ---------------------------------------------------------
 # 4. Average CPU utilization on the LB under load
 # ---------------------------------------------------------
-envoy_active = envoy_8c_lb[envoy_8c_lb["idle"] < 95.0]
+envoy_active = envoy_8c_lb[envoy_8c_lb["idle"] < 99.5]
 xdp_active = xdp_lb[xdp_lb["idle"] < 99.5]
 
-labels = ["Envoy (8 cores)", "eBPF/XDP"]
+labels = ["Envoy (8 worker threads)", "eBPF/XDP"]
 usr_vals  = [envoy_active["usr"].mean(),  xdp_active["usr"].mean()]
 sys_vals  = [envoy_active["sys"].mean(),  xdp_active["sys"].mean()]
 soft_vals = [envoy_active["soft"].mean(), xdp_active["soft"].mean()]
@@ -179,7 +179,7 @@ ax.set_xticks(x_cpu)
 ax.set_xticklabels(labels)
 ax.set_ylim(0, 110)
 ax.set_ylabel("CPU Utilization on bench-lb (%)")
-ax.set_title("Average CPU Distribution on the Load Balancer (under load)")
+ax.set_title("Average CPU Distribution on the Load Balancer (AWS EC2, under load)")
 ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=False)
 
 for i in range(len(labels)):

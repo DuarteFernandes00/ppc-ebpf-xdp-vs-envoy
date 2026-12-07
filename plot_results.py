@@ -28,21 +28,21 @@ def fmt_rps(v):
 
 
 def plot_envoy_cores(rows, out_dir):
-    cores = [int(r["Cores"]) for r in rows]
+    workers = [int(r["Cores"]) for r in rows]
     rps = [float(r["Requests/sec"]) for r in rows]
-    ideal = [rps[0] * (c / cores[0]) for c in cores]
+    ideal = [rps[0] * (worker_count / workers[0]) for worker_count in workers]
 
     plt.figure(figsize=(8, 5))
-    plt.plot(cores, rps, marker="o", linewidth=2.2, color="#1f77b4", label="Envoy (measured)")
-    plt.plot(cores, ideal, linestyle="--", linewidth=1.5, color="#888888", label="Ideal linear scalability")
+    plt.plot(workers, rps, marker="o", linewidth=2.2, color="#1f77b4", label="Envoy (measured)")
+    plt.plot(workers, ideal, linestyle="--", linewidth=1.5, color="#888888", label="Ideal linear scalability")
 
-    for c, v in zip(cores, rps):
-        plt.annotate(fmt_rps(v), (c, v), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=9)
+    for worker_count, value in zip(workers, rps):
+        plt.annotate(fmt_rps(value), (worker_count, value), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=9)
 
-    plt.title("Envoy Scalability by Number of CPU Cores (100 Connections)")
-    plt.xlabel("CPU Cores (--concurrency)")
+    plt.title("Envoy Scalability by Number of Worker Threads (Local, 100 Connections)")
+    plt.xlabel("Worker Threads (--concurrency)")
     plt.ylabel("Throughput (Requests/sec)")
-    plt.xticks(cores)
+    plt.xticks(workers)
     plt.grid(True, linestyle=":", alpha=0.6)
     plt.legend()
     plt.tight_layout()
@@ -58,14 +58,14 @@ def plot_throughput(envoy_rows, xdp_rows, out_dir):
 
     plt.figure(figsize=(8, 5))
     plt.plot(x, xdp_rps, marker="s", linewidth=2.2, color="#2ca02c", label="eBPF/XDP (L4 Kernel)")
-    plt.plot(x, envoy_rps, marker="o", linewidth=2.2, color="#1f77b4", label="Envoy 8 cores (L7 Userspace)")
+    plt.plot(x, envoy_rps, marker="o", linewidth=2.2, color="#1f77b4", label="Envoy 8 worker threads (L7 Userspace)")
 
     for i, v in enumerate(xdp_rps):
         plt.annotate(fmt_rps(v), (i, v), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=9, color="#2ca02c")
     for i, v in enumerate(envoy_rps):
         plt.annotate(fmt_rps(v), (i, v), textcoords="offset points", xytext=(0, -14), ha="center", fontsize=9, color="#1f77b4")
 
-    plt.title("Throughput: Envoy (8 cores) vs. eBPF/XDP")
+    plt.title("Throughput (Local): Envoy (8 worker threads) vs. eBPF/XDP")
     plt.xlabel("Concurrent Connections")
     plt.ylabel("Throughput (Requests/sec)")
     plt.xticks(x, labels)
@@ -87,7 +87,7 @@ def plot_p99(envoy_rows, xdp_rows, out_dir):
 
     plt.figure(figsize=(8, 5))
     plt.plot(x, xdp_p99, marker="s", linewidth=2.2, color="#2ca02c", label="eBPF/XDP P99")
-    plt.plot(x, envoy_p99, marker="o", linewidth=2.2, color="#1f77b4", label="Envoy 8 cores P99")
+    plt.plot(x, envoy_p99, marker="o", linewidth=2.2, color="#1f77b4", label="Envoy 8 worker threads P99")
 
     for i, (v, err) in enumerate(zip(xdp_p99, xdp_err)):
         txt = f"{v:.1f}ms" + (f"\n({err} err)" if err > 0 else "")
@@ -96,10 +96,13 @@ def plot_p99(envoy_rows, xdp_rows, out_dir):
 
     for i, (v, err) in enumerate(zip(envoy_p99, envoy_err)):
         txt = f"{v:.1f}ms" + (f"\n(Errors: {err}!)" if err > 0 else "")
-        plt.annotate(txt, (i, v), textcoords="offset points", xytext=(0, -18 if err == 0 else 10), ha="center", fontsize=8.5,
+        at_right_edge = i == len(envoy_p99) - 1 and err > 0
+        xytext = (-8, 10) if at_right_edge else (0, -18 if err == 0 else 10)
+        plt.annotate(txt, (i, v), textcoords="offset points", xytext=xytext,
+                     ha="right" if at_right_edge else "center", fontsize=8.5,
                      color="#d62728" if err > 0 else "#1f77b4", fontweight="bold" if err > 0 else "normal")
 
-    plt.title("HTTP P99 Latency and Errors: Envoy (8 CPU Cores) vs. eBPF/XDP")
+    plt.title("HTTP P99 Latency and Errors (Local): Envoy (8 worker threads) vs. eBPF/XDP")
     plt.xlabel("Concurrent Connections")
     plt.ylabel("P99 Latency (ms)")
     plt.xticks(x, labels)
