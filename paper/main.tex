@@ -1,0 +1,317 @@
+%%
+%% Final Report for the PPC project (DI/FCUL).
+%% Based on the `acmart` (sigplan) template provided on Moodle.
+%%
+\documentclass[sigplan]{acmart}
+\settopmatter{printacmref=false} % Removes citation information below abstract
+\renewcommand\footnotetextcopyrightpermission[1]{} % Removes footnote with conference info
+
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{placeins}
+
+% Keep floats tight and prevent them from drifting into later sections
+\renewcommand{\topfraction}{0.92}
+\renewcommand{\bottomfraction}{0.85}
+\setcounter{topnumber}{3}
+\setcounter{bottomnumber}{2}
+\setcounter{totalnumber}{4}
+\renewcommand{\dbltopfraction}{0.92}
+\renewcommand{\dbltopnumber}{2}
+\renewcommand{\textfraction}{0.06}
+\renewcommand{\floatpagefraction}{0.75}
+\renewcommand{\dblfloatpagefraction}{0.75}
+
+\lstset{
+  language=C,
+  basicstyle=\ttfamily\scriptsize,
+  keywordstyle=\color{blue!70!black}\bfseries,
+  commentstyle=\color{green!45!black}\itshape,
+  stringstyle=\color{red!60!black},
+  breaklines=true,
+  frame=single,
+  numbers=none,
+  tabsize=2,
+  showstringspaces=false,
+  aboveskip=6pt,
+  belowskip=4pt
+}
+
+\begin{document}
+
+\title{Evaluating eBPF/XDP vs. Userspace Proxies for High-Concurrency Load Balancing}
+
+\author{Duarte Fernandes}
+\affiliation{%
+ \institution{
+  Programação Paralela e Concorrente \\
+  Mestrado em Engenharia Informática \\
+  Faculdade de Ciências, Universidade de Lisboa}
+ }
+\email{fc55327@alunos.ciencias.ulisboa.pt}
+
+\begin{abstract}
+Software load balancers are critical to cloud-native infrastructure, yet traditional userspace proxies incur heavy CPU overhead from kernel-to-userspace copies, system calls, and context switching. This study empirically compares a userspace Layer~7 (L7) proxy (Envoy~v1.31.0) against a custom kernel-space Layer~4 (L4) load balancer built with eBPF and the eXpress Data Path (XDP). After validating the pipeline locally with Linux Network Namespaces, we evaluate both systems on a dedicated three-node AWS EC2 topology (\texttt{c6i.2xlarge} load balancer; \texttt{c6i.xlarge} client and backend) across 100 to 10,000 concurrent connections ($n = 10$ measured runs after a discarded 5-second warm-up, zero HTTP errors). eBPF/XDP achieves 4.86$\times$ to 6.44$\times$ higher median throughput than Envoy (peaking at 390.0k vs.\ 71.7k~RPS) and 4.32$\times$ to 5.81$\times$ lower median P99 latency (44.45~ms vs.\ 230.77~ms at 10,000 connections), with Mann--Whitney~U tests confirming significance across all tiers ($p < 0.001$, Cliff's $|\delta| = 1.00$ for 500--10,000 connections; $p = 0.0028$, $\delta = -0.80$ for P99 at 100 connections). While Envoy saturates all 8 vCPUs (94.2\% average active CPU; 100\% steady state), eBPF/XDP consumes only 3.1\% CPU (exclusively SoftIRQ). We also quantify Envoy's sub-linear worker scaling (4.78$\times$ speedup across 1--8 threads, 59.7\% efficiency) and key AWS ENA deployment constraints.
+\end{abstract}
+
+\pagestyle{plain}
+\maketitle
+
+\section{Introduction}
+
+\noindent\textbf{Context and Problem.} High-throughput network services rely on software load balancers to distribute traffic across backend fleets. Userspace proxies such as Envoy, HAProxy, and NGINX provide rich Layer~7 (L7) features over POSIX sockets, but every forwarded packet traverses the Linux networking stack twice, incurring socket buffer (\texttt{sk\_buff}) allocations, kernel--userspace copies, system calls, and context switches. Under thousands of concurrent connections, this overhead saturates load balancer CPUs. Modern Linux kernels address this via the Extended Berkeley Packet Filter (eBPF) and the eXpress Data Path (XDP), executing verified, JIT-compiled packet processing directly inside the NIC driver before \texttt{sk\_buff} allocation~\cite{hoiland2018xdp}.
+
+\medskip
+\noindent\textbf{Motivation.} Choosing between a userspace L7 proxy and an eBPF/XDP data plane balances raw forwarding efficiency against L7 functionality and operational complexity. Empirical data on real cloud VMs---together with practical deployment constraints such as AWS Elastic Network Adapter (ENA) queue limits and VPC MAC rewriting---helps engineers decide when kernel-space forwarding is justified.
+
+\medskip
+\noindent\textbf{Research Questions and Hypotheses.} We investigate:
+\begin{itemize}
+  \item \textbf{RQ1:} Is there a significant performance difference (throughput, tail latency, and CPU utilization) between kernel-space (eBPF/XDP) and userspace (Envoy) load balancing under high concurrency?
+  \item \textbf{RQ2:} How do Envoy's throughput and parallel efficiency scale across 1, 2, 4, and 8 worker threads, and what limits linear scaling?
+\end{itemize}
+Our null hypothesis ($H_0$) posits no significant performance or scaling difference between architectures; our alternative hypothesis ($H_1$) posits that eBPF/XDP delivers significantly higher throughput, lower tail latency, and drastically lower CPU usage by bypassing the kernel networking stack.
+
+\medskip
+\noindent\textbf{Goals and Outline.} We (1) build an automated benchmark pipeline, (2) implement a stateless L4 eBPF/XDP load balancer in C, (3) evaluate both systems locally and on AWS EC2, and (4) analyze scaling limits and engineering trade-offs. Section~\ref{sec:background} covers background concepts; Section~\ref{sec:related} reviews related work; Section~\ref{sec:methodology} details our methodology; Section~\ref{sec:results} presents empirical results; Section~\ref{sec:challenges} documents deployment challenges; Section~\ref{sec:discussion} discusses trade-offs and threats to validity; and Section~\ref{sec:conclusions} concludes.
+
+\section{Background} \label{sec:background}
+
+\subsection{Linux Networking Stack and Userspace Overhead}
+In standard Linux networking, arriving frames trigger NIC interrupts (or NAPI polling), allocate \texttt{sk\_buff} metadata, and traverse L2 bridging, Netfilter/iptables, IP routing, and TCP state processing. Userspace proxies terminate client sockets and open backend sockets via \texttt{epoll\_wait}, \texttt{recv}, and \texttt{send}, doubling kernel--userspace copies, cache pollution, and context-switch overhead per request.
+
+\subsection{Envoy Proxy Threading Model}
+Envoy is a C++ L7 proxy using an event-driven ``shared-nothing'' worker model~\cite{envoy2024threading}. A main thread handles control-plane updates while worker threads (\texttt{-{}-concurrency N}) each run an independent non-blocking \texttt{libevent} loop, pinning accepted connections to their worker to minimize lock contention. Nonetheless, shared kernel accept queues, SoftIRQs, and physical core contention still bound scaling under Amdahl's Law~\cite{amdahl1967}.
+
+\subsection{eBPF and the eXpress Data Path (XDP)}
+eBPF is an in-kernel virtual machine that attaches sandboxed programs to kernel hooks without modifying kernel source~\cite{vieira2020ebpf}. The eBPF verifier statically enforces memory safety and bounded execution before JIT compilation to native instructions. XDP is the earliest network receive hook, executing inside the NIC driver's RX ring before \texttt{sk\_buff} allocation~\cite{hoiland2018xdp}. Programs inspect raw buffers (\texttt{ctx->data} to \texttt{ctx->data\_end}), rewrite headers in-place, and return \texttt{XDP\_DROP}, \texttt{XDP\_PASS}, \texttt{XDP\_TX} (bounce out the same NIC), \texttt{XDP\_REDIRECT}, or \texttt{XDP\_ABORTED}. XDP supports Generic, Native (driver-level, used here), and Offloaded modes.
+
+\section{Related Work} \label{sec:related}
+
+\noindent\textbf{Google Maglev.} Eisenbud et~al.~\cite{eisenbud2016maglev} built Maglev, a distributed L4 software load balancer achieving line-rate forwarding via userspace kernel-bypass (direct NIC ring access) and consistent hashing. However, kernel-bypass designs (like DPDK) typically require dedicated busy-polling cores and forfeit standard Linux networking tools.
+
+\medskip
+\noindent\textbf{Meta Katran.} To avoid dedicated polling cores, Meta open-sourced Katran~\cite{meta2018katran}, an eBPF/XDP L4 load balancer using Direct Server Return (DSR) and IP-in-IP encapsulation. Katran coexists with standard Linux services while exposing practical XDP constraints---such as MTU ceilings and lack of fragmentation---echoed in our AWS experiments.
+
+\medskip
+\noindent\textbf{Cilium and eBPF Studies.} In Kubernetes, Cilium replaces linear \texttt{kube-proxy} iptables chains with $O(1)$ eBPF hash maps and optional native XDP acceleration, lowering latency and CPU cost~\cite{cilium_kubeproxy}. Academically, H{\o}iland-J{\o}rgensen et~al.~\cite{hoiland2018xdp} established XDP's design and multi-million~pps microbenchmarks; Vieira et~al.~\cite{vieira2020ebpf} surveyed eBPF/XDP programming models; and Miano et~al.~\cite{miano2018ebpf} documented verifier and stateful-service engineering lessons.
+
+\medskip
+\noindent\textbf{Positioning.} Unlike hyperscaler BGP/DSR systems or synthetic packet-drop microbenchmarks, we conduct an end-to-end HTTP comparison between a production L7 proxy (Envoy) and a self-contained native XDP L4 load balancer on virtualized AWS EC2 hardware, isolating both parallel scaling limits and cloud deployment constraints.
+
+\section{Experimental Architecture and Methodology} \label{sec:methodology}
+
+Our evaluation progressed through two phases: a local prototype with Linux Network Namespaces (Phase~1) and a distributed AWS EC2 deployment (Phase~2).
+
+\subsection{Phase 1: Local Network Namespaces}
+Initial validation ran on a Fedora Linux laptop using three isolated namespaces (\texttt{ip netns}) linked by \texttt{veth} pairs: \texttt{ns-client} (\texttt{10.0.1.1}, \texttt{wrk -t4}, 10~s runs across 100--2,000 connections), \texttt{ns-lb} (\texttt{10.0.1.2}/\texttt{10.0.2.2}, Envoy~v1.31.0 with 1--8 workers or eBPF/XDP), and \texttt{ns-backend} (\texttt{10.0.2.1}, NGINX returning a 3-byte \texttt{OK} payload with logging disabled), orchestrated by \texttt{run\_benchmark.py}. Because local and AWS setups differ in thread counts and durations, Phase~1 is analyzed qualitatively.
+
+\subsection{Phase 2: Distributed AWS EC2 Topology}
+To eliminate single-host CPU and cache contention, we deployed three dedicated EC2 instances in \texttt{eu-north-1a} (Stockholm) running Ubuntu~24.04.5~LTS, Linux kernel \texttt{7.0.0-1021-aws} (\texttt{x86\_64}), Envoy~v1.31.0, NGINX~1.24.0, \texttt{clang} (\texttt{-O2 -g -target bpf}), and \texttt{wrk}:
+\begin{itemize}
+  \item \textbf{\texttt{bench-client}} (\texttt{c6i.xlarge}, 4~vCPUs, 8~GiB, \texttt{172.31.27.247}): \texttt{wrk -t8} with \texttt{ulimit -n 65535}.
+  \item \textbf{\texttt{bench-lb}} (\texttt{c6i.2xlarge}, 8~vCPUs, 16~GiB, \texttt{172.31.24.201}): AWS ENA interface (\texttt{ens5}) running Envoy~v1.31.0 (\texttt{-{}-concurrency} 1, 2, 4, 8; kernel-scheduled across 8~vCPUs) or native XDP (\texttt{xdp\_lb\_aws.o}).
+  \item \textbf{\texttt{bench-backend}} (\texttt{c6i.xlarge}, 4~vCPUs, 8~GiB, \texttt{172.31.22.143}): NGINX~1.24.0 (\texttt{worker\_processes auto}, \texttt{worker\_connections 10240}, logs disabled, static 3-byte \texttt{OK} on port~80).
+\end{itemize}
+
+\subsection{eBPF/XDP Implementation (\texttt{xdp\_lb\_aws.c})}
+We implemented a stateless L4 TCP NAT load balancer in restricted C, compiled with \texttt{clang -O2 -g -target bpf} and attached in native mode (\texttt{ip link set dev ens5 xdp obj aws/xdp\_lb\_aws.o sec xdp/lb}). Using an \texttt{XDP\_TX} ``on-a-stick'' path, the program: (1)~validates Ethernet, IPv4 (\texttt{ihl == 5}), and TCP bounds against \texttt{ctx->data\_end} (passing non-matching traffic via \texttt{XDP\_PASS}); (2)~rewrites ingress Client$\rightarrow$LB:8080 packets to LB$\rightarrow$Backend:80 and egress Backend:80$\rightarrow$LB replies back to LB:8080$\rightarrow$Client; (3)~updates IPv4 and TCP checksums incrementally in-place (\texttt{update\_csum32}, \texttt{update\_csum16}); and (4)~overwrites \texttt{eth->h\_source} and \texttt{eth->h\_dest} with the LB ENI and next-hop ARP MACs before returning \texttt{XDP\_TX} (Listing~\ref{lst:xdp}).
+
+\begin{lstlisting}[float=t, caption={Core ingress NAT and L2 forwarding in \texttt{aws/xdp\_lb\_aws.c}.}, label={lst:xdp}]
+// INGRESS: Client -> LB:8080 ==> LB -> Backend:80
+if (iph->saddr == client_ip && iph->daddr == lb_ip &&
+    tcph->dest == lb_port) {
+    update_csum32(&iph->check,  client_ip, lb_ip);
+    update_csum32(&iph->check,  lb_ip, backend_ip);
+    update_csum32(&tcph->check, client_ip, lb_ip);
+    update_csum32(&tcph->check, lb_ip, backend_ip);
+    update_csum16(&tcph->check, lb_port, backend_port);
+
+    iph->saddr = lb_ip;
+    iph->daddr = backend_ip;
+    tcph->dest = backend_port;
+
+    __builtin_memcpy(eth->h_source, lb_mac, ETH_ALEN);
+    __builtin_memcpy(eth->h_dest, backend_mac, ETH_ALEN);
+    return XDP_TX;
+}
+\end{lstlisting}
+
+\subsection{Variables, Protocol, and Statistical Analysis}
+\noindent\textbf{Variables.} \emph{Independent:} architecture (Envoy vs.\ eBPF/XDP), concurrency (100, 500, 1,000, 2,000, 5,000, 10,000 keep-alive connections), and Envoy workers (1, 2, 4, 8). \emph{Dependent:} throughput (RPS), mean and P99 latency (ms), HTTP errors, LB CPU breakdown (\texttt{\%usr}, \texttt{\%sys}, \texttt{\%soft}, \texttt{\%idle}), and NIC drops. \emph{Controlled:} EC2 instance types in \texttt{eu-north-1a}, OS/kernel, NGINX 3-byte payload, \texttt{wrk -t8}, \texttt{ulimit -n 65535}, MTU~1500, and 4 combined ENA queues.
+
+\medskip
+\noindent\textbf{Protocol and Profiling.} Using \texttt{run\_aws\_bench\_stats.py} (in \texttt{aws/}), each condition starts with a discarded 5-second warm-up (stabilizing TCP handshakes, ARP, frequency scaling, and queues), followed by $n = 10$ independent 6-second measured runs with 1-second cooldowns. This $n = 10$ design balances statistical power against cloud runtime and achieved tight stability (RPS IQRs $< 1.5\%$ of the median). To avoid timing perturbation, LB CPU and NIC drops (\texttt{mpstat} and \texttt{/sys/class/net/ens5/statistics/}) were logged during dedicated 15-second steady-state sweeps (\texttt{aws/run\_aws\_bench.py}) using an identical active-sample filter (\texttt{\%idle < 99.5\%}).
+
+\medskip
+\noindent\textbf{Statistics and Reproducibility.} Normality was checked via Shapiro--Wilk~\cite{shapiro1965}. Because cloud tail latencies can be non-Gaussian, we report medians and IQRs ($Q_3 - Q_1$), test significance with two-sided Mann--Whitney~U tests ($\alpha = 0.05$)~\cite{mann1947}, and quantify effect size with Cliff's~$\delta$~\cite{cliff1993} (negligible $< 0.147$, small $< 0.33$, medium $< 0.474$, large $\ge 0.474$). All source code (\texttt{xdp\_lb\_aws.c}, \texttt{envoy-aws.yaml}), benchmark harnesses, raw CSV datasets (\texttt{resultados\_aws/}), plotting/statistical scripts (\texttt{analise\_estatistica\_aws.py}, \texttt{gerar\_graficos.py}), and step-by-step reproduction instructions (\texttt{README.md}) are included in the submitted repository to reproduce all tables and figures offline.
+
+\section{Experimental Results} \label{sec:results}
+
+\subsection{Preliminary Local Findings (Phase 1)}
+In early local smoke tests, replacing Python's single-threaded \texttt{http.server} (8,191~RPS, 70,391 errors) with NGINX lifted 1-core throughput to 34,806~RPS with zero errors. However, full local sweeps (Figures~\ref{fig:local_scale}--\ref{fig:local_p99}) exposed severe single-host CPU contention: Envoy regressed from 27.7k~RPS (6 workers) to 26.8k~RPS (8 workers) and incurred 513 HTTP errors at 2,000 connections, while XDP delivered traffic ($\approx$97.5k vs.\ $\approx$20.9k~RPS) so fast into the shared CPU that the starved backend accumulated 911.5--934.6~ms P99 latency (vs.\ Envoy's 189.1~ms). These distortions directly motivated our distributed AWS evaluation.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.84\columnwidth]{figures/1_envoy_escalabilidade.png}
+  \caption{Local Envoy scalability by worker threads (100 connections).}
+  \label{fig:local_scale}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.84\columnwidth]{figures/2_throughput_envoy_vs_xdp.png}
+  \caption{Local throughput: Envoy (8 workers) vs.\ eBPF/XDP.}
+  \label{fig:local_rps}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.84\columnwidth]{figures/3_latencia_p99_e_erros.png}
+  \caption{Local HTTP P99 latency and errors: Envoy (8 workers) vs.\ eBPF/XDP.}
+  \label{fig:local_p99}
+\end{figure}
+
+\subsection{Distributed AWS Evaluation (RQ1)}
+
+\begin{table*}[t]
+\centering
+\caption{AWS EC2 Statistical Comparison ($n = 10$ runs after 5~s warm-up, 0 HTTP errors, 0 NIC drops): Envoy (8 workers) vs.\ eBPF/XDP. All Cliff's~$\delta$ values correspond to a \emph{large} effect size ($|\delta| \ge 0.474$).}
+\label{tab:aws_stats}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}r r r c r r c l@{}}
+\toprule
+\textbf{Conns} & \textbf{Envoy RPS} & \textbf{XDP RPS} & \textbf{RPS} & \textbf{Envoy P99} & \textbf{XDP P99} & \textbf{P99} & \textbf{Mann--Whitney $p$, Cliff's $\delta$} \\
+ & \textbf{Med (IQR)} & \textbf{Med (IQR)} & \textbf{Speedup} & \textbf{Med (IQR)} & \textbf{Med (IQR)} & \textbf{Reduction} & \textbf{(RPS; P99)} \\
+\midrule
+100    & 67,946 (772)   & 329,922 (3,077) & \textbf{4.86$\times$} & 2.28~ms (0.32)    & 0.49~ms (0.01) & \textbf{4.68$\times$} & $p < 0.001, +1.00$; $p = 0.0028, -0.80$ \\
+500    & 71,666 (235)   & 390,005 (4,150) & \textbf{5.44$\times$} & 10.45~ms (0.55)   & 2.10~ms (0.06) & \textbf{4.98$\times$} & $p < 0.001, +1.00$; $p < 0.001, -1.00$ \\
+1,000  & 70,461 (331)   & 386,972 (1,577) & \textbf{5.49$\times$} & 18.39~ms (0.75)   & 4.08~ms (0.12) & \textbf{4.51$\times$} & $p < 0.001, +1.00$; $p < 0.001, -1.00$ \\
+2,000  & 63,631 (658)   & 374,172 (1,719) & \textbf{5.88$\times$} & 37.72~ms (2.09)   & 8.74~ms (0.26) & \textbf{4.32$\times$} & $p < 0.001, +1.00$; $p < 0.001, -1.00$ \\
+5,000  & 51,027 (235)   & 328,823 (2,018) & \textbf{6.44$\times$} & 127.59~ms (11.25) & 21.95~ms (0.57) & \textbf{5.81$\times$} & $p < 0.001, +1.00$; $p < 0.001, -1.00$ \\
+10,000 & 49,461 (1,565) & 295,962 (3,198) & \textbf{5.98$\times$} & 230.77~ms (10.08) & 44.45~ms (2.33) & \textbf{5.19$\times$} & $p < 0.001, +1.00$; $p < 0.001, -1.00$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.74\textwidth]{figures/stats_boxplot_rps.png}
+  \caption{AWS \texttt{c6i} throughput distribution ($n = 10$ runs after 5~s warm-up): Envoy (L7) vs.\ eBPF/XDP (L4).}
+  \label{fig:aws_rps}
+\end{figure*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.74\textwidth]{figures/stats_boxplot_p99.png}
+  \caption{AWS \texttt{c6i} P99 latency distribution on a log scale ($n = 10$ runs after 5~s warm-up).}
+  \label{fig:aws_p99}
+\end{figure*}
+
+Separating client, load balancer, and backend onto dedicated AWS \texttt{c6i} instances eliminated host interference, yielding zero HTTP errors and zero NIC drops across all 60 runs per system. Table~\ref{tab:aws_stats} and Figures~\ref{fig:aws_rps}--\ref{fig:aws_p99} summarize the $n = 10$ results:
+\begin{enumerate}
+  \item \textbf{Throughput Advantage:} eBPF/XDP achieves 4.86$\times$--6.44$\times$ higher median RPS, peaking at 390,005~RPS (500 conns) and sustaining 295,962~RPS at 10,000 conns. Envoy peaks at 71,666~RPS (500 conns) and declines by 31.0\% to 49,461~RPS at 10,000 conns due to \texttt{epoll} and socket overhead ($p < 0.001$, $\delta = +1.00$).
+  \item \textbf{Tail Latency Control:} eBPF/XDP cuts median P99 latency by 4.32$\times$--5.81$\times$, from 2.28~ms to 0.49~ms (100 conns) and from 230.77~ms to 44.45~ms (10,000 conns).
+  \item \textbf{Stability and Cloud Outlier:} Tight IQRs confirm warm-up stability. Run~9 of XDP at 100 conns exhibited an isolated 81.27~ms P99 spike (transient hypervisor/VPC jitter), which Shapiro--Wilk flagged ($p < 0.05$). Mann--Whitney~U confirmed XDP remained significantly faster even with the outlier included ($p = 0.0028$, $\delta = -0.80$).
+\end{enumerate}
+
+\subsection{Envoy Worker Thread Scalability (RQ2)}
+
+\begin{table*}[t]
+\centering
+\caption{AWS EC2 Envoy Worker Thread Scalability (1,000 Concurrent Connections, $n = 10$ runs, 0 errors).}
+\label{tab:envoy_scale}
+\small
+\resizebox{0.92\textwidth}{!}{%
+\begin{tabular}{@{}l r r r c c l@{}}
+\toprule
+\textbf{Workers (\texttt{-{}-concurrency})} & \textbf{Median RPS (IQR)} & \textbf{Avg.\ Lat.} & \textbf{P99 Lat.\ (IQR)} & \textbf{Speedup} & \textbf{Efficiency} & \textbf{Steady-State LB CPU} \\
+\midrule
+1 Worker (Base) & 14,852 (160) & 66.71~ms & 85.09~ms (5.45) & \textbf{1.00$\times$} & 100.0\% & $\approx$13.3\% (1 of 8 vCPUs) \\
+2 Workers       & 31,695 (258) & 31.38~ms & 39.81~ms (2.53) & \textbf{2.13$\times$} & 106.7\% & $\approx$26.1\% (2 of 8 vCPUs) \\
+4 Workers       & 57,839 (449) & 17.18~ms & 22.29~ms (1.32) & \textbf{3.89$\times$} &  97.4\% & $\approx$52.2\% (4 of 8 vCPUs) \\
+8 Workers       & 70,936 (497) & 14.01~ms & 18.56~ms (1.02) & \textbf{4.78$\times$} &  59.7\% & 100.0\% (8 of 8 vCPUs) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+We scaled Envoy across 1, 2, 4, and 8 worker threads on \texttt{bench-lb} at 1,000 connections (Table~\ref{tab:envoy_scale}, Figure~\ref{fig:envoy_workers}). Steady-state CPU ($\approx$13.3\%, 26.1\%, 52.2\%, 100.0\%) confirms each worker saturates one vCPU. Scaling is near-linear from 1 to 4 workers (3.89$\times$ speedup, 97.4\% efficiency; P99 drops from 85.09~ms to 22.29~ms), with a slight super-linear gain at 2 workers (2.13$\times$) from reduced per-worker scheduling contention. Under Amdahl's Law~\cite{amdahl1967}, $S(p) = 1 / (s + (1 - s)/p)$, this 1--4 worker regime corresponds to a negligible effective serial fraction ($s_{\text{eff}} \approx 0.9\%$). Expanding from 4 to 8 workers, however, raises throughput by only 22.6\% (57.8k to 70.9k~RPS), dropping efficiency to 59.7\% (4.78$\times$ speedup, $s_{\text{eff}} \approx 9.6\%$). Because \texttt{c6i.2xlarge} pairs 4 physical Intel Xeon Ice Lake cores with SMT/Hyper-Threading (8~vCPUs), exceeding 4 workers forces threads to compete for shared execution pipelines, L1/L2 caches, and kernel SoftIRQ queues rather than hitting an application-level lock.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.90\columnwidth]{figures/stats_envoy_workers.png}
+  \caption{Envoy worker scaling on AWS \texttt{c6i.2xlarge} at 1,000 connections ($n = 10$ runs).}
+  \label{fig:envoy_workers}
+\end{figure}
+
+\subsection{Load Balancer CPU Utilization}
+Profiling \texttt{bench-lb} explains the throughput gap (Figure~\ref{fig:aws_cpu}):
+\begin{itemize}
+  \item \textbf{Envoy (8 workers):} Averages 94.2\% active CPU across the sweep (including brief 2~s inter-stage transitions) and hits 100.0\% steady-state saturation ($\approx$75--79\% \texttt{\%usr}, $\approx$11--12\% \texttt{\%sys}, $\approx$10--12\% \texttt{\%soft}). The load balancer is the bottleneck.
+  \item \textbf{eBPF/XDP:} Averages 3.1\% active CPU ($\approx$96.9\% idle), with 0.00\% \texttt{\%usr}, 0.00\% \texttt{\%sys}, and $\approx$2.9--3.3\% \texttt{\%soft}. Because \texttt{XDP\_TX} runs inside the ENA NAPI poll loop without syscalls or userspace transitions, \texttt{bench-lb} remains nearly idle at 390.0k~RPS---shifting the bottleneck to the 4-vCPU client/backend.
+\end{itemize}
+These results decisively reject $H_0$ and confirm $H_1$.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.90\columnwidth]{figures/7_cpu_lb_envoy_vs_xdp.png}
+  \caption{Average active CPU breakdown on \texttt{bench-lb} (AWS EC2, dedicated 15~s profiling sweep).}
+  \label{fig:aws_cpu}
+\end{figure}
+
+
+
+\section{Engineering and System-Tuning Challenges} \label{sec:challenges}
+
+Real-world AWS deployment exposed three critical tuning requirements:
+\begin{enumerate}
+  \item \textbf{FD Limits and Envoy Circuit Breakers:} Default \texttt{ulimit -n 1024} and Envoy cluster limits (\texttt{max\_connections: 1024}) initially caused HTTP~503 bursts and artificially inflated RPS from local rejections. Raising \texttt{ulimit -n 65535} and circuit breakers above 10,000 eliminated all errors.
+  \item \textbf{AWS ENA Native XDP Constraints:} Attaching \texttt{xdp\_lb\_aws.o} failed under default settings because the ENA driver requires single-page frames (reducing jumbo MTU~9001 to \texttt{mtu 1500}) and dedicated XDP TX queues (halving queues via \texttt{ethtool -L ens5 combined 4}).
+  \item \textbf{AWS VPC L2 MAC Rewriting:} Unlike local \texttt{veth} MAC swapping, AWS VPC switches silently drop frames unless \texttt{eth->h\_source} matches the LB ENI MAC and \texttt{eth->h\_dest} matches the ARP-resolved next-hop MAC (\texttt{ip neigh show dev ens5}).
+\end{enumerate}
+
+\section{Discussion and Threats to Validity} \label{sec:discussion}
+
+\subsection{Architectural Trade-Off and Practical Impact}
+While eBPF/XDP achieves up to 6.44$\times$ higher throughput at $\approx$30$\times$ lower CPU, the two layers differ in functional scope. Our XDP program performs stateless L2--L4 rewriting without terminating TCP or parsing HTTP, whereas Envoy terminates TCP, parses HTTP/1.1, and natively supports TLS, L7 routing, retries, and observability. In production (e.g., Meta Katran fronting L7 proxies), they are complementary: XDP absorbs volumetric edge traffic at L4, while Envoy handles application-aware routing behind it.
+
+Our measurements yield two direct engineering implications for cloud deployments. First, on SMT-enabled instances such as \texttt{c6i.2xlarge}, provisioning Envoy beyond the physical core count (4 to 8 workers) doubles vCPU consumption (52.2\% to 100\%) for only +22.6\% throughput; capping Envoy at one worker per physical core preserves CPU headroom for kernel SoftIRQs and avoids cache thrashing. Second, sustaining the 390k~RPS achieved by a single XDP node at 3.1\% CPU would require roughly 5--6 fully saturated \texttt{c6i.2xlarge} Envoy instances, demonstrating that offloading L4 forwarding to native XDP substantially lowers edge compute costs and tail-latency risk under bursty concurrency.
+
+\subsection{Threats to Validity and Limitations}
+\begin{itemize}
+  \item \textbf{Client/Backend Saturation Under XDP:} With \texttt{bench-lb} $\approx$96.9\% idle, the 390.0k~RPS peak reflects 4-vCPU 
+  
+  client/backend saturation rather than XDP's upper bound.
+  \item \textbf{Fixed XDP Queues:} Fixing ENA to 4 combined queues at 3.1\% CPU prevented meaningful XDP core-scaling sweeps under a single 4-vCPU client.
+  \item \textbf{Run Window and Cloud Jitter:} Six-second windows ($n = 10$) in a multi-tenant cloud can still exhibit isolated tail outliers (e.g., 81.27~ms at 100 conns), motivating non-parametric statistics; bare-metal or longer runs would further reduce variance.
+  \item \textbf{Minimal Plaintext Payload \& Single Backend:} The 3-byte plaintext response and compile-time single-backend NAT isolate per-packet overhead but omit TLS, larger payloads, and dynamic BPF map lookups (e.g., Maglev hashing).
+  \item \textbf{Cross-Phase Differences:} Local (\texttt{-t4}, 10~s) and AWS (\texttt{-t8}, 5~s warm-up + $10 \times 6$~s / 15~s profiling) protocols differ and are compared only qualitatively.
+\end{itemize}
+
+\section{Conclusions and Future Work} \label{sec:conclusions}
+
+We empirically compared Envoy~v1.31.0 against a native eBPF/XDP L4 load balancer across local namespaces and a three-node AWS EC2 topology ($n = 10$ runs).
+
+\medskip
+\noindent\textbf{RQ1 (Performance \& Efficiency):} Yes. eBPF/XDP delivers statistically significant gains across all concurrency tiers: 4.86$\times$--6.44$\times$ higher median throughput (up to 390.0k vs.\ 71.7k~RPS) and 4.32$\times$--5.81$\times$ lower median P99 latency (44.45~ms vs.\ 230.77~ms at 10,000 conns; $p < 0.001$, $|\delta| = 1.00$ for 500--10,000 conns; $p = 0.0028$, $\delta = -0.80$ for P99 at 100 conns), while reducing LB CPU usage from 94.2\% (100\% steady state) to 3.1\% SoftIRQ.
+
+\medskip
+\noindent\textbf{RQ2 (Envoy Parallel Scaling):} Envoy scales near-linearly from 1 to 4 workers (3.89$\times$ speedup, 97.4\% efficiency; 14.85k to 57.84k~RPS), but drops to 59.7\% efficiency (4.78$\times$, 70.94k~RPS) at 8 workers due to SMT/Hyper-Threading core sharing and SoftIRQ contention.
+
+\subsection{Future Work}
+Next steps include: (1)~adding BPF hash maps and Maglev consistent hashing for multi-backend clusters; (2)~using multiple load generators and a direct client--backend baseline to find XDP's true line-rate ceiling; (3)~testing 1--64~KB payloads and TLS HTTP/2/3; and (4)~evaluating hybrid XDP-L4 + Envoy-L7 topologies.
+
+\section*{Use of AI Tools}
+Google Gemini and GitHub Copilot assisted in brainstorming research questions, developing Python benchmarking/statistical/plotting scripts, troubleshooting Linux/AWS ENA networking, and refining English phrasing. All experiments, implementations, raw data, and analyses were executed and validated by the author.
+
+\FloatBarrier
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}
